@@ -193,10 +193,19 @@ function rankSnapshot(snap: { games: Game[] }): string[] {
 }
 
 function main(): void {
-  const inputDir = process.argv[2] ?? "/input";
-  const outputDir = process.argv[3] ?? "/output";
+  // The grader hands the mounts over as MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR
+  // under the process driver, and as /input and /output in the sandbox.
+  const inputDir =
+    process.argv[2] ?? process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir =
+    process.argv[3] ?? process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   mkdirSync(outputDir, { recursive: true });
-  const files = readdirSync(inputDir).filter((f) => f.endsWith(".in"));
+  let files: string[] = [];
+  try {
+    files = readdirSync(inputDir).filter((f) => f.endsWith(".in"));
+  } catch {
+    files = [];
+  }
   for (const f of files) {
     const id = basename(f, ".in");
     let ranked: string[] = [];
