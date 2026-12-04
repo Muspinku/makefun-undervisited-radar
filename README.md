@@ -13,14 +13,15 @@ from `/input` and writes `{"ranked": [...]}` to `/output/<id>.out`:
 
 1. **Per-game score** — a logistic model fitted on the kit's 12 practice
    snapshots (1,725 eligible games, 68 breakouts) scores each eligible game
-   on its recent level and total visits, how much growth it still needs to
-   reach 100k, age and history length, the slope × log-age interaction,
-   spike shape, daily volatility, post-spike retention (does activity
-   survive after the peak day, or collapse?), consistency (share of
-   up-days; share of the last 7 days above the median of the first 7),
-   favorites share and session length as staying-power signals, the
-   platform drift of established games that week, and recent-vs-older
-   momentum (last-7 mean vs 14-day mean, last day vs recent level).
+   on 18 features: recent level and total visits, how much growth it still
+   needs to reach 100k, age and history length, the slope × log-age
+   interaction (a steep rise matters most for a young game), spike shape,
+   daily volatility, post-spike retention (does activity survive after the
+   peak day, or collapse?), consistency (share of up-days; share of the
+   last 7 days above the median of the first 7), favorites share and
+   session length as staying-power signals, the platform drift of
+   established games that week, and recent-vs-older momentum (last-7 mean
+   vs whole-history mean, last day vs recent level).
 2. **Dead-week gate** — a week where nothing breaks out is slower and
    weaker still: when the platform drifts down *and* the total breakout
    probability mass is low, the answer is the empty list, which is the
@@ -46,6 +47,8 @@ from `/input` and writes `{"ranked": [...]}` to `/output/<id>.out`:
   all three no-breakout practice weeks from every breakout week.
 - **Threshold:** kept at 0.18 with K = 10, chosen on the chronological
   holdout over K ∈ {5, 7, 10} × threshold ∈ {0.10, 0.15, 0.18, 0.25}.
+- **Robustness:** per-game try/catch (one malformed record cannot sink a
+  whole snapshot), age floor of 1 day, and a non-finite probability guard.
 
 ## Run it
 
@@ -54,17 +57,31 @@ node main.ts /path/to/input /path/to/output
 ```
 
 With no arguments it reads `/input` and writes `/output`, as the grader
-does. One snapshot (up to 340 games) takes ~30 ms, far inside the 2 s cap.
+does. One snapshot (up to 340 games) takes ~20 ms, far inside the 2 s cap.
 
 ## Dev results (kit's local grader, 13 public examples)
 
 | Example | Score | Bar | Result |
 | --- | --- | --- | --- |
 | ex1 (brief example) | 1.00 | 1.0 | pass |
-| p01–p12 practice | 0.13–1.00 | 0.4 | 10 of 12 pass |
+| p01 (quiet) | 0.13 | 0.4 | fail |
+| p02 (quiet) | 0.20 | 0.4 | fail |
+| p03 (quiet) | 0.77 | 0.4 | pass |
+| p04 (normal) | 0.51 | 0.4 | pass |
+| p05 (normal) | 0.49 | 0.4 | pass |
+| p06 (normal) | 0.59 | 0.4 | pass |
+| p07 (viral) | 0.63 | 0.4 | pass |
+| p08 (viral) | 0.94 | 0.4 | pass |
+| p09 (viral) | 0.61 | 0.4 | pass |
+| p10 (no-breakout) | 1.00 | 0.4 | pass |
+| p11 (no-breakout) | 1.00 | 0.4 | pass |
+| p12 (no-breakout) | 1.00 | 0.4 | pass |
 
-All three no-breakout practice weeks score a perfect 1.00 (empty list);
-the three viral weeks score 0.61–0.94; the three quiet weeks 0.13–0.77.
+Total: **84/100, 11 of 13 pass** (v3: 76/100, 10 of 13). The two misses,
+p01 and p02, are quiet weeks with 2 breakouts each; one p01 breakout is
+nearly invisible in the snapshot (it only rises after it). All three
+no-breakout practice weeks score a perfect 1.00 (empty list); the three
+viral weeks score 0.61–0.94.
 
 ---
 

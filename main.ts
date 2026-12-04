@@ -1,36 +1,39 @@
 // North Star Radar v4 — Undervisited Radar: Rank the Next Roblox Breakout
 //
-// Reads one snapshot per file from /input/<id>.in and writes the ranked
-// shortlist to /output/<id>.out. A game breaks out when it is eligible
-// (visits < 25,000) and its visits plus the next 30 days reach 100,000.
+// One snapshot per file: reads /input/<id>.in, writes the ranked shortlist
+// to /output/<id>.out as {"ranked": [...]}. A game breaks out when it is
+// eligible (visits < 25,000) and its visits plus the next 30 days reach
+// 100,000.
 //
-// Method (calibrated on the kit's 12 practice snapshots, whose outcomes are
-// public): a logistic model scores every eligible game on
-//   - recent level (log of the mean of the last 3 non-zero daily counts)
-//     and total visits,
-//   - how much growth the game still needs (need / 30 days at recent level),
-//   - age and history length, plus the slope x log-age interaction
-//     (a steep rise matters most for a young game),
-//   - spike shape (max day vs recent level), daily volatility,
-//     and post-spike retention (mean daily visits after the peak day,
-//     divided by the peak: a spike that holds is real, one that
-//     collapses is a trap),
-//   - consistency (share of up-days; share of the last 7 days above the
-//     median of the first 7),
-//   - favorites share and session length as staying-power signals,
-//   - the platform drift of established games that week,
-//   - recent-vs-older momentum (last-7 mean vs 14-day mean, last day
-//     vs recent level).
-// Raw per-game log-slopes were dropped: rolling-origin backtests and
-// leave-one-snapshot-out checks showed the slope features added noise
-// once the ratio and interaction features were in; only the
-// slope x log-age interaction survived ablation.
-// One gate protects the no-breakout weeks (worth 5 points each, passed
-// only by an empty list): the platform drifting down AND a total breakout
-// probability mass below 5 means "nothing is credibly reaching 100k",
-// so the answer is the empty list. There is deliberately no
-// mass-only gate: a quiet week with real candidates ranked #1/#2 must
-// never be emptied by a low total mass alone.
+// Method (fitted on the kit's 12 public practice snapshots): a logistic
+// model scores every eligible game on 18 features:
+//   level — log of the mean of the last 3 non-zero daily counts, and log
+//     of total visits;
+//   need — how much growth is still required: log of
+//     (100,000 - visits) / (30 days at the recent level);
+//   age — log age, a new-game flag (age <= 2), an old-game flag
+//     (age >= 61), and history length (non-zero days / 14);
+//   slope x log-age — the log-slope of daily visits, used only inside
+//     this interaction: a steep rise matters most for a young game. Raw
+//     log-slope features were dropped after ablation showed they added
+//     noise once the ratio and interaction features were in;
+//   spike shape — log of (peak day / recent level), daily volatility
+//     (coefficient of variation), and post-spike retention (mean daily
+//     visits after the peak day, divided by the peak: a spike that holds
+//     is real, one that collapses is a trap);
+//   consistency — share of up-days, and share of the last 7 days above
+//     the median of the first 7 days;
+//   engagement — favorites share x10 and session length / 20, as
+//     staying-power signals;
+//   drift — the platform drift of established games that week x100;
+//   momentum — log of (last-7 mean / whole-history mean) and log of
+//     (last day / recent level).
+// One gate protects the no-breakout weeks (5 points each, passed only by
+// an empty list): the platform drifting down AND a total breakout
+// probability mass below 5 means "nothing is credibly reaching 100k", so
+// the answer is the empty list. There is deliberately no mass-only gate:
+// a quiet week with real candidates ranked #1/#2 must never be emptied
+// by a low total mass alone.
 // Otherwise the top games with breakout probability >= 0.18 are listed,
 // likeliest first, at most 10.
 //
@@ -39,31 +42,45 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-// --- fitted logistic weights (trained in-session on the 12 practice
-// snapshots; 1725 eligible games, 68 breakouts; L2 lambda 1.0,
-// batch gradient descent, lr 0.1, 10000 iterations) ---
+// --- fitted logistic weights (trained on the 12 practice snapshots;
+// 1,725 eligible games, 68 breakouts; L2 lambda 1.0, batch gradient
+// descent, lr 0.1, 10,000 iterations) ---
 // Feature order: logL, logVisits, logNeed, logAge, ageNew, ageOld,
 // histLen, sLogAge, logSpike, cv, postPeak, upShare, aboveMed,
 // fav10, sess20, drift100, logM7M14, logLastL.
+// W[0] is the intercept; W[i+1] is the weight of feature i.
 const W = [
-  -6.42465, 0.592024, 0.533266, -0.650067, -0.247518, -0.039078, -0.948448,
-  0.338108, 1.281497, -0.609918, -0.867486, 0.035597, 0.522135, -0.339966,
-  0.401306, 0.293051, 0.548557, 0.156411, 0.278745,
+  -6.424649652109552, 0.5920239377636576, 0.5332655392540592,
+  -0.6500666793894249, -0.24751841769931604, -0.03907757652882289,
+  -0.9484476143908679, 0.33810771097721065, 1.281496952932631,
+  -0.6099177672538562, -0.8674861837751283, 0.03559709536767814,
+  0.52213452851242, -0.3399660836179492, 0.4013060722211964,
+  0.29305087757795856, 0.5485571301768086, 0.1564111291521953,
+  0.27874463526411186,
 ];
 const MU = [
-  4.72012, 8.059432, 3.327429, 3.572775, 0.056344, 0.373333, 0.852258,
-  0.066642, 0.502255, 0.389075, 0.719861, 0.505127, 0.515392, 0.524672,
-  0.694935, 0.803592, 0.181976, -0.023429,
+  4.720120044151817, 8.059431624644285, 3.3274285900371217,
+  3.5727746340272764, 0.056344086021505375, 0.37333333333333335,
+  0.8522580645161301, 0.06664150484010033, 0.5022551541038595,
+  0.3890749674721951, 0.7198612168583511, 0.5051266200943635,
+  0.5153917050691235, 0.5246721000601701, 0.6949354838709676,
+  0.8035918376833485, 0.18197583432841466, -0.023428986194733426,
 ];
 const SD = [
-  1.60326, 1.316321, 1.630477, 1.581743, 0.230585, 0.48369, 0.287697,
-  0.275267, 0.521247, 0.441532, 0.207242, 0.181748, 0.363127, 0.29847,
-  0.387407, 1.864283, 0.331634, 0.249848,
+  1.6032596563020345, 1.3163214084674817, 1.6304774221395955,
+  1.5817431155028094, 0.23058497347378829, 0.48368952392579023,
+  0.28769713814976744, 0.27526659052912156, 0.5212468662002618,
+  0.4415316478049043, 0.20724219941003627, 0.18174758557063703,
+  0.3631266539675812, 0.2984697492663671, 0.3874067853600981,
+  1.8642826381060669, 0.3316341902133926, 0.2498476702144389,
 ];
 
 const PICK_THRESHOLD = 0.18;
+const MAX_PICKS = 10;
 const DRIFT_GATE = -0.008; // platform log-drift per day below this: dead week
 const MASS_GATE = 5.0; // with a down-drifting platform, mass below this: dead week
+const ELIGIBLE_VISITS = 25000;
+const BREAKOUT_TARGET = 100000;
 
 interface Game {
   id: string;
@@ -101,7 +118,7 @@ function sigmoid(z: number): number {
 }
 
 function platformDrift(games: Game[]): number {
-  let est = games.filter((g) => g.visits >= 25000);
+  let est = games.filter((g) => g.visits >= ELIGIBLE_VISITS);
   if (est.length < 10) est = games; // too few established games: use all
   if (est.length === 0) return 0;
   const days = est[0].daily_visits.length;
@@ -139,7 +156,7 @@ function breakoutProbability(g: Game, drift: number): number {
   let varSum = 0;
   for (const v of nz) varSum += (v - mean) * (v - mean);
   const cv = Math.sqrt(varSum / n) / Math.max(1, mean);
-  const need = 100000 - g.visits;
+  const need = BREAKOUT_TARGET - g.visits;
   const age = Math.max(1, g.days_since_release ?? 14);
   const fav = (g.favorites ?? 0) / Math.max(1, g.visits);
   const sess = g.avg_session_min ?? 10;
@@ -201,7 +218,7 @@ function rankSnapshot(snap: { games: Game[] }): string[] {
   const scored: { id: string; p: number }[] = [];
   let mass = 0;
   for (const g of games) {
-    if (g.visits >= 25000) continue;
+    if (g.visits >= ELIGIBLE_VISITS) continue;
     let p = 0;
     try {
       p = breakoutProbability(g, drift);
@@ -223,7 +240,7 @@ function rankSnapshot(snap: { games: Game[] }): string[] {
   for (const c of scored) {
     if (c.p < PICK_THRESHOLD) break;
     out.push(c.id);
-    if (out.length >= 10) break;
+    if (out.length >= MAX_PICKS) break;
   }
   return out;
 }
