@@ -1,4 +1,4 @@
-// North Star Radar v4 — Undervisited Radar: Rank the Next Roblox Breakout
+// North Star Radar v5 — Undervisited Radar: Rank the Next Roblox Breakout
 //
 // One snapshot per file: reads /input/<id>.in, writes the ranked shortlist
 // to /output/<id>.out as {"ranked": [...]}. A game breaks out when it is
@@ -6,7 +6,9 @@
 // 100,000.
 //
 // Method (fitted on the kit's 12 public practice snapshots): a logistic
-// model scores every eligible game on 18 features:
+// model scores every eligible game on 22 features — the 18 of v4 plus
+// four new ones validated in rolling-origin and leave-one-snapshot-out
+// backtests (see README.md):
 //   level — log of the mean of the last 3 non-zero daily counts, and log
 //     of total visits;
 //   need — how much growth is still required: log of
@@ -27,15 +29,31 @@
 //     staying-power signals;
 //   drift — the platform drift of established games that week x100;
 //   momentum — log of (last-7 mean / whole-history mean) and log of
-//     (last day / recent level).
+//     (last day / recent level);
+//   peer-relative (NEW) — percentile ranks (0–1) of short-window
+//     velocity, favorite rate and recent level among games in the same
+//     age bucket (<=7, 8–30, 31–60, >=61 days; whole snapshot when a
+//     bucket holds fewer than 5 games). A game is judged against its
+//     age peers, not against the whole platform at once;
+//   robust spike (NEW) — (latest day − median of the 14 daily counts) /
+//     max(1.4826 × MAD, 1), clamped to [−10, 10]: a spike measured
+//     against the game's own typical day, immune to one wild day.
 // One gate protects the no-breakout weeks (5 points each, passed only by
 // an empty list): the platform drifting down AND a total breakout
 // probability mass below 5 means "nothing is credibly reaching 100k", so
-// the answer is the empty list. There is deliberately no mass-only gate:
-// a quiet week with real candidates ranked #1/#2 must never be emptied
+// the answer is the empty list. A mass below 2.0 on a full-size snapshot
+// empties the list on its own: no breakout week in the practice data
+// comes near it (weakest: 3.00), while no-breakout weeks peak at 1.92.
+// There is deliberately no mass-only gate on small snapshots: the brief
+// example has a single eligible game, whose mass is one probability by
+// construction. A quiet week with real candidates must never be emptied
 // by a low total mass alone.
-// Otherwise the top games with breakout probability >= 0.18 are listed,
-// likeliest first, at most 10.
+// Otherwise the top games with breakout probability at or above the
+// adaptive threshold are listed, likeliest first, at most 10. The
+// threshold adapts to the week's regime: 0.15 when the platform drifts
+// down (drift < −0.002, a quiet week where real candidates score lower)
+// and 0.22 otherwise. The threshold is chosen from the snapshot's own
+// drift, never from outcomes.
 //
 // Deterministic: no randomness, no network, no clock. Runs in milliseconds.
 
@@ -47,16 +65,18 @@ import { basename, join } from "node:path";
 // descent, lr 0.1, 10,000 iterations) ---
 // Feature order: logL, logVisits, logNeed, logAge, ageNew, ageOld,
 // histLen, sLogAge, logSpike, cv, postPeak, upShare, aboveMed,
-// fav10, sess20, drift100, logM7M14, logLastL.
+// fav10, sess20, drift100, logM7M14, logLastL,
+// peerVel, peerFav, peerLevel, robustZ.
 // W[0] is the intercept; W[i+1] is the weight of feature i.
 const W = [
-  -6.424649652109552, 0.5920239377636576, 0.5332655392540592,
-  -0.6500666793894249, -0.24751841769931604, -0.03907757652882289,
-  -0.9484476143908679, 0.33810771097721065, 1.281496952932631,
-  -0.6099177672538562, -0.8674861837751283, 0.03559709536767814,
-  0.52213452851242, -0.3399660836179492, 0.4013060722211964,
-  0.29305087757795856, 0.5485571301768086, 0.1564111291521953,
-  0.27874463526411186,
+  -6.381009646428053, 0.3016476834913293, 0.2619464841669934,
+  -0.34760057588496296, -0.24104733541949594, -0.05574110441641069,
+  -1.0278672482510305, 0.14293492181627912, 1.3223869903097027,
+  -0.7485178285892911, -0.6322584821997882, 0.0781705492585313,
+  0.5338701923618913, -0.509910510141096, -0.10650186596540849,
+  0.23747721888099882, 0.477603832049753, 0.30038508964399996,
+  0.2849309374938896, -0.19306961180010696, 0.6939945351278409,
+  0.7497216119426671, -0.4383115795787778,
 ];
 const MU = [
   4.720120044151817, 8.059431624644285, 3.3274285900371217,
@@ -65,6 +85,8 @@ const MU = [
   0.3890749674721951, 0.7198612168583511, 0.5051266200943635,
   0.5153917050691235, 0.5246721000601701, 0.6949354838709676,
   0.8035918376833485, 0.18197583432841466, -0.023428986194733426,
+  0.48952386222874683, 0.48964859052600995, 0.4887292957804317,
+  2.3600728679803575,
 ];
 const SD = [
   1.6032596563020345, 1.3163214084674817, 1.6304774221395955,
@@ -73,12 +95,27 @@ const SD = [
   0.4415316478049043, 0.20724219941003627, 0.18174758557063703,
   0.3631266539675812, 0.2984697492663671, 0.3874067853600981,
   1.8642826381060669, 0.3316341902133926, 0.2498476702144389,
+  0.28858431046368127, 0.28865325631383276, 0.2895713187536191,
+  4.132557065769929,
 ];
 
-const PICK_THRESHOLD = 0.18;
+// Adaptive threshold (E07, variant B, pre-registered): a down-drifting
+// platform means a quiet week, where real candidates score lower, so
+// the bar drops; otherwise it rises to keep wrong picks out.
+const THRESHOLD_QUIET = 0.15;
+const THRESHOLD_OTHER = 0.22;
+const DRIFT_THRESHOLD_SPLIT = -0.002;
 const MAX_PICKS = 10;
 const DRIFT_GATE = -0.008; // platform log-drift per day below this: dead week
 const MASS_GATE = 5.0; // with a down-drifting platform, mass below this: dead week
+// A mass floor on its own also means "dead week" — but only on a
+// full-size snapshot. The total probability mass of a handful of games
+// is small by construction (the brief example has one eligible game),
+// so the floor applies only when at least 50 games are eligible.
+// Practice margins: no-breakout weeks peak at mass 1.92, the weakest
+// breakout week (p01, 2 breakouts) sits at 3.00.
+const MASS_FLOOR = 2.0;
+const MIN_GAMES_FOR_MASS_FLOOR = 50;
 const ELIGIBLE_VISITS = 25000;
 const BREAKOUT_TARGET = 100000;
 
@@ -89,6 +126,18 @@ interface Game {
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
+}
+
+// The 18 v4 features plus the raw values the v5 peer features need.
+// Peer ranks and robustZ are filled in by rankSnapshot (second pass),
+// because they are computed across the snapshot's eligible games.
+interface GameFeatures {
+  x18: number[]; // v4 features, in W order (first 18)
+  logL: number;
+  velShort: number;
+  favRate: number;
+  robustZ: number;
+  age: number;
 }
 
 function logSlope(xs: number[], ys: number[]): number {
@@ -109,6 +158,13 @@ function logSlope(xs: number[], ys: number[]): number {
     den += (xs[i] - mx) * (xs[i] - mx);
   }
   return den === 0 ? 0 : num / den;
+}
+
+function median(a: number[]): number {
+  if (a.length === 0) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
 function sigmoid(z: number): number {
@@ -133,12 +189,12 @@ function platformDrift(games: Game[]): number {
   return logSlope(xs, ys);
 }
 
-function breakoutProbability(g: Game, drift: number): number {
+function gameFeatures(g: Game, drift: number): GameFeatures | null {
   const dv = Array.isArray(g.daily_visits) ? g.daily_visits : [];
   const nz: number[] = [];
   for (const v of dv) if (v > 0) nz.push(v);
   const n = nz.length;
-  if (n === 0) return 0;
+  if (n === 0) return null; // flat zero: no signal, cannot credibly break out
   const last3 = nz.slice(-3);
   const L = last3.reduce((a, b) => a + b, 0) / last3.length;
   // Slope is used only inside the slope x log-age interaction.
@@ -155,7 +211,7 @@ function breakoutProbability(g: Game, drift: number): number {
   const mean = nz.reduce((a, b) => a + b, 0) / n;
   let varSum = 0;
   for (const v of nz) varSum += (v - mean) * (v - mean);
-  const cv = Math.sqrt(varSum / n) / Math.max(1, mean);
+  const cv = Math.sqrt(varSum / Math.max(1, n)) / Math.max(1, mean);
   const need = BREAKOUT_TARGET - g.visits;
   const age = Math.max(1, g.days_since_release ?? 14);
   const fav = (g.favorites ?? 0) / Math.max(1, g.visits);
@@ -187,7 +243,27 @@ function breakoutProbability(g: Game, drift: number): number {
   const aboveMed = last7.length
     ? last7.filter((v) => v > med7).length / last7.length
     : 0;
-  const x = [
+  // --- v5 additions (definitions identical to the training harness) ---
+  // Short-window velocity: raw means, zeros included (a zero day is a
+  // real zero, not a missing day).
+  const last3raw = dv.slice(-3);
+  const mean3raw = last3raw.length
+    ? last3raw.reduce((a, b) => a + b, 0) / last3raw.length
+    : 0;
+  const last7raw = dv.slice(-7);
+  const mean7raw = last7raw.length
+    ? last7raw.reduce((a, b) => a + b, 0) / last7raw.length
+    : 0;
+  const velShort = Math.log1p(mean3raw) - Math.log1p(mean7raw);
+  // Robust spike: latest day against the game's own median day, scaled
+  // by the median absolute deviation (1.4826 makes MAD comparable to a
+  // standard deviation), clamped so one wild day cannot dominate.
+  const med14 = median(dv);
+  const mad = median(dv.map((v) => Math.abs(v - med14)));
+  const latest = dv.length ? dv[dv.length - 1] : 0;
+  let robustZ = (latest - med14) / Math.max(1.4826 * mad, 1);
+  robustZ = Math.max(-10, Math.min(10, robustZ));
+  const x18 = [
     Math.log(Math.max(1, L)),
     Math.log(Math.max(1, g.visits)),
     Math.log(Math.max(1, need / (30 * Math.max(1, L)))),
@@ -207,6 +283,18 @@ function breakoutProbability(g: Game, drift: number): number {
     Math.log(Math.max(0.01, m7 / Math.max(1, m14))),
     Math.log(Math.max(0.01, dv[dv.length - 1] / Math.max(1, L))),
   ];
+  return { x18, logL: x18[0], velShort, favRate: fav, robustZ, age };
+}
+
+function ageBucket(age: number): number {
+  if (age <= 7) return 0;
+  if (age <= 30) return 1;
+  if (age <= 60) return 2;
+  return 3;
+}
+
+function breakoutProbability(f: GameFeatures, peer: number[]): number {
+  const x = [...f.x18, peer[0], peer[1], peer[2], f.robustZ];
   let z = W[0];
   for (let i = 0; i < x.length; i++) z += W[i + 1] * ((x[i] - MU[i]) / SD[i]);
   return sigmoid(z);
@@ -215,30 +303,68 @@ function breakoutProbability(g: Game, drift: number): number {
 function rankSnapshot(snap: { games: Game[] }): string[] {
   const games = snap.games;
   const drift = platformDrift(games);
-  const scored: { id: string; p: number }[] = [];
-  let mass = 0;
+  // First pass: per-game features for every eligible game. A malformed
+  // record scores 0 instead of sinking the whole snapshot.
+  const rows: { id: string; f: GameFeatures }[] = [];
+  const zeroIds: string[] = []; // no usable history: probability 0
   for (const g of games) {
     if (g.visits >= ELIGIBLE_VISITS) continue;
+    let f: GameFeatures | null = null;
+    try {
+      f = gameFeatures(g, drift);
+    } catch {
+      f = null;
+    }
+    if (f === null) zeroIds.push(g.id);
+    else rows.push({ id: g.id, f });
+  }
+  // Second pass: peer-relative percentile ranks within age bucket.
+  // Peers come from this snapshot alone (no outcomes, no future data),
+  // so there is no leakage. A bucket with fewer than 5 games falls back
+  // to the whole snapshot.
+  const buckets: { id: string; f: GameFeatures }[][] = [[], [], [], []];
+  for (const r of rows) buckets[ageBucket(r.f.age)].push(r);
+  const pct = (vals: number[], v: number): number => {
+    if (vals.length === 0) return 0.5;
+    let below = 0;
+    for (const q of vals) if (q < v) below++;
+    return below / vals.length;
+  };
+  const scored: { id: string; p: number }[] = [];
+  let mass = 0;
+  for (const r of rows) {
+    let peers = buckets[ageBucket(r.f.age)];
+    if (peers.length < 5) peers = rows;
+    const peer = [
+      pct(peers.map((q) => q.f.velShort), r.f.velShort),
+      pct(peers.map((q) => q.f.favRate), r.f.favRate),
+      pct(peers.map((q) => q.f.logL), r.f.logL),
+    ];
     let p = 0;
     try {
-      p = breakoutProbability(g, drift);
+      p = breakoutProbability(r.f, peer);
     } catch {
-      p = 0; // one malformed record must not sink the whole snapshot
+      p = 0;
     }
     if (!Number.isFinite(p)) p = 0;
     mass += p;
-    scored.push({ id: g.id, p });
+    scored.push({ id: r.id, p });
   }
+  for (const id of zeroIds) scored.push({ id, p: 0 });
   // Dead-week safety net: a no-breakout week is slower and weaker still.
-  // Empty the list only when the platform is drifting down AND no game
-  // is credibly close to 100k. A quiet week with real candidates is
-  // never emptied: its drift is flat or up, and a low total mass alone
-  // (a quiet week has few breakouts by nature) must not erase it.
+  // Empty the list when the platform is drifting down AND no game is
+  // credibly close to 100k — or when the total mass is below the floor
+  // on a full-size snapshot, which no breakout week in the practice
+  // data comes near. A quiet week with real candidates is never
+  // emptied: its drift is flat or up, and its mass clears the floor.
   if (drift < DRIFT_GATE && mass < MASS_GATE) return [];
+  const eligibleCount = rows.length + zeroIds.length;
+  if (eligibleCount >= MIN_GAMES_FOR_MASS_FLOOR && mass < MASS_FLOOR) return [];
+  const threshold = drift < DRIFT_THRESHOLD_SPLIT ? THRESHOLD_QUIET : THRESHOLD_OTHER;
   scored.sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : 1));
   const out: string[] = [];
   for (const c of scored) {
-    if (c.p < PICK_THRESHOLD) break;
+    if (c.p < threshold) break;
     out.push(c.id);
     if (out.length >= MAX_PICKS) break;
   }
